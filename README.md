@@ -15,31 +15,19 @@ Run these commands from the folder containing `Hasher.py`:
 python Hasher.py [options] <file-or-folder> [<file-or-folder> ...]
 ```
 
-SHA-256 is the default:
+- SHA-256 is the default
+
+- Choose SHA-1 or SHA-256(Default) with `-a` or `--algorithm`:
 
 ```powershell
-python Hasher.py "test file1.txt"
+python Hasher.py -a 'sha1 or sha256' "test file1.txt"
 ```
 
-Choose SHA-1 with `-a` or `--algorithm`:
+- Hash every file in a folder, including its subfolders:
 
-```powershell
-python Hasher.py -a sha1 "test file1.txt"
-```
+- You can provide multiple files or folders:
 
-Hash every file in a folder, including its subfolders:
-
-```powershell
-python Hasher.py test_folder
-```
-
-You can provide multiple files or folders:
-
-```powershell
-python Hasher.py file1.txt file2.txt test_folder
-```
-
-Show the help message:
+- Show the help message:
 
 ```powershell
 python Hasher.py --help
