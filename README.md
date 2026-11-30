@@ -15,6 +15,20 @@ Run these commands from the folder containing `Hasher.py`:
 python Hasher.py [options] <file-or-folder> [<file-or-folder> ...]
 ```
 
+Create a SHA-256 baseline for files under `test` (including subfolders), then
+compare the folder against that saved baseline:
+
+```powershell
+python Hasher.py baseline
+python Hasher.py check
+```
+
+The baseline is saved as `test/baseline.json`. Both commands accept an optional
+folder path, for example `python Hasher.py baseline path\to\test-folder`.
+The check command reports added, modified, and deleted files separately.
+Use `python Hasher.py baseline --help` or `python Hasher.py check --help` to
+view command-specific options.
+
 - SHA-256 is the default
 
 - Choose SHA-1 or SHA-256(Default) with `-a` or `--algorithm`:
