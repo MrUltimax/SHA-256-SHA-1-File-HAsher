@@ -1,8 +1,0 @@
-Generate
-lambda
-hello
-Cipher
-OSINT
-Scapy
-TODOList
-Scale
