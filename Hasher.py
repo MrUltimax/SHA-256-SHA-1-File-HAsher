@@ -1,12 +1,21 @@
 import hashlib
+import hmac
+import fnmatch
 import json
 import argparse
+import logging
+import os
+import secrets
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
 
 BASELINE = "baseline.json"
+WATCH_CONFIG = Path(__file__).with_name("watch_config.json")
+DEFAULT_HMAC_KEY = Path.home() / ".file_hasher_hmac_key"
+BASELINE_FORMAT_VERSION = 1
 
 parser = argparse.ArgumentParser(description="File hasher")
 parser.add_argument("file", nargs="?", help="File to hash")
@@ -89,12 +98,235 @@ def build_snapshot(                 #this fn will build snapshot of the files in
     return snapshot
 
 
-def save_baseline(                  #this fn save baseline sanpshot as json.
-    target_dir: Path, baseline: dict[str, dict[str, str | int]]
+def _watch_path_is_ignored(relative_path: str, patterns: Sequence[str]) -> bool:
+    return any(
+        fnmatch.fnmatch(relative_path, pattern)
+        or any(fnmatch.fnmatch(part, pattern) for part in relative_path.split("/"))
+        for pattern in patterns
+    )
+
+
+def load_watch_config(config_path: Path) -> list[str]:
+    with config_path.open("r", encoding="utf-8") as config_file:
+        config = json.load(config_file)
+    if not isinstance(config, dict):
+        raise ValueError(f"Invalid watch config format: {config_path}")
+    patterns = config.get("ignore_patterns")
+    if not isinstance(patterns, list) or not all(
+        isinstance(pattern, str) for pattern in patterns
+    ):
+        raise ValueError(
+            f"Watch config must contain an 'ignore_patterns' list of strings: {config_path}"
+        )
+    return patterns
+
+
+def build_watch_snapshot(
+    target_dir: Path,
+    ignore_patterns: Sequence[str],
+    logger: logging.Logger,
+    previous: dict[str, dict[str, str | int]] | None = None,
+    log_path: Path | None = None,
+) -> dict[str, dict[str, str | int]]:
+    if not target_dir.is_dir():
+        raise ValueError(f"Not a directory: {target_dir}")
+
+    target_dir = target_dir.resolve()
+    snapshot: dict[str, dict[str, str | int]] = {}
+    inaccessible_directories: list[Path] = []
+    log_path_key = (
+        os.path.normcase(os.path.abspath(log_path)) if log_path is not None else None
+    )
+
+    def log_walk_error(error: OSError) -> None:
+        logger.warning("Unable to scan %s: %s", error.filename, error)
+        if error.filename:
+            inaccessible_directories.append(Path(error.filename))
+
+    for root, directories, filenames in os.walk(
+        target_dir, onerror=log_walk_error
+    ):
+        root_path = Path(root)
+        relative_root = root_path.relative_to(target_dir).as_posix()
+        if relative_root == ".":
+            relative_root = ""
+        directories[:] = [
+            directory
+            for directory in directories
+            if not _watch_path_is_ignored(
+                f"{relative_root}/{directory}".lstrip("/"), ignore_patterns
+            )
+        ]
+
+        for filename in filenames:
+            file_path = root_path / filename
+            relative_path = file_path.relative_to(target_dir).as_posix()
+            is_log_file = (
+                log_path_key is not None
+                and os.path.normcase(os.path.abspath(file_path)) == log_path_key
+            )
+            if relative_path != BASELINE and (
+                is_log_file
+                or _watch_path_is_ignored(relative_path, ignore_patterns)
+            ):
+                continue
+            try:
+                digest = hash_file(file_path, "sha256")
+                stat = file_path.stat()
+            except FileNotFoundError as error:
+                logger.warning("File disappeared while scanning %s: %s", relative_path, error)
+                continue
+            except PermissionError as error:
+                logger.warning("Permission denied while scanning %s: %s", relative_path, error)
+                if previous is not None and relative_path in previous:
+                    snapshot[relative_path] = previous[relative_path]
+                continue
+            except OSError as error:
+                logger.warning("Unable to scan %s: %s", relative_path, error)
+                if previous is not None and relative_path in previous:
+                    snapshot[relative_path] = previous[relative_path]
+                continue
+            snapshot[relative_path] = {
+                "hash": digest,
+                "size": stat.st_size,
+                "modified_time": datetime.fromtimestamp(
+                    stat.st_mtime, timezone.utc
+                ).isoformat(timespec="microseconds").replace("+00:00", "Z"),
+            }
+
+    if previous is not None:
+        for inaccessible_directory in inaccessible_directories:
+            try:
+                relative_directory = inaccessible_directory.resolve().relative_to(
+                    target_dir
+                ).as_posix()
+            except ValueError:
+                continue
+            if relative_directory == ".":
+                snapshot.update(
+                    {path: entry for path, entry in previous.items() if path not in snapshot}
+                )
+                continue
+            prefix = f"{relative_directory.rstrip('/')}/"
+            for path, entry in previous.items():
+                if path == relative_directory or path.startswith(prefix):
+                    snapshot.setdefault(path, entry)
+
+    return snapshot
+
+
+def watch_directory(
+    target_dir: Path,
+    interval: float,
+    ignore_patterns: Sequence[str],
+    logger: logging.Logger,
+    log_path: Path,
+    key_path: Path,
 ) -> None:
+    key_path = _key_path_outside_target(target_dir, key_path)
+    previous = build_watch_snapshot(
+        target_dir, ignore_patterns, logger, log_path=log_path
+    )
+    if BASELINE in previous:
+        load_baseline(target_dir, key_path)
+    print(f"Watching {target_dir} every {interval:g} seconds. Press Ctrl+C to stop.")
+    while True:
+        time.sleep(interval)
+        current = build_watch_snapshot(
+            target_dir,
+            ignore_patterns,
+            logger,
+            previous=previous,
+            log_path=log_path,
+        )
+        changes = compare_snapshots(current, previous)
+        for category in ("added", "modified", "deleted"):
+            for file_path in changes[category]:
+                message = f"{category.title()}: {file_path}"
+                logger.info(message)
+                if sys.stdout.isatty():
+                    print(f"\033[93m[CHANGE]\033[0m {message}")
+                else:
+                    print(f"[CHANGE] {message}")
+                if file_path == BASELINE:
+                    try:
+                        load_baseline(target_dir, key_path)
+                    except (OSError, ValueError) as error:
+                        tamper_message = (
+                            f"Baseline integrity verification failed: {error}"
+                        )
+                        logger.error(tamper_message)
+                        if sys.stdout.isatty():
+                            print(f"\033[91m[TAMPER]\033[0m {tamper_message}")
+                        else:
+                            print(f"[TAMPER] {tamper_message}")
+        previous = current
+
+
+def _key_path_outside_target(target_dir: Path, key_path: Path) -> Path:
+    target_path = target_dir.resolve()
+    resolved_key_path = key_path.expanduser().resolve()
+    try:
+        resolved_key_path.relative_to(target_path)
+    except ValueError:
+        return resolved_key_path
+    raise ValueError("The HMAC key file must be outside the baseline folder.")
+
+
+def _load_hmac_key(key_path: Path, create: bool) -> bytes:
+    try:
+        key = key_path.read_bytes()
+    except FileNotFoundError:
+        if not create:
+            raise ValueError(
+                f"HMAC key file not found: {key_path}. Create a baseline first "
+                "or provide the key file used to sign it."
+            )
+        key_path.parent.mkdir(parents=True, exist_ok=True)
+        key = secrets.token_bytes(32)
+        try:
+            descriptor = os.open(
+                key_path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+                0o600,
+            )
+            with os.fdopen(descriptor, "wb") as key_file:
+                key_file.write(key)
+        except FileExistsError:
+            key = key_path.read_bytes()
+    if not key:
+        raise ValueError(f"HMAC key file is empty: {key_path}")
+    return key
+
+
+def _canonical_baseline_payload(files: dict[str, object]) -> bytes:
+    payload = {"version": BASELINE_FORMAT_VERSION, "files": files}
+    return json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+def save_baseline(                  #this fn save baseline sanpshot as json.
+    target_dir: Path,
+    baseline: dict[str, object],
+    key_path: Path = DEFAULT_HMAC_KEY,
+) -> None:
+    key_path = _key_path_outside_target(target_dir, key_path)
+    key = _load_hmac_key(key_path, create=True)
+    payload = {
+        "version": BASELINE_FORMAT_VERSION,
+        "files": baseline,
+    }
+    signature = hmac.new(
+        key, _canonical_baseline_payload(baseline), hashlib.sha256
+    ).hexdigest()
     baseline_path = target_dir / BASELINE
     with baseline_path.open("w", encoding="utf-8") as f:
-        json.dump(baseline, f, indent=4)
+        json.dump({**payload, "hmac_sha256": signature}, f, indent=4)
 
 
 def snapshot_entries_match(                             #it checks if entries in snapshot matches or not.
@@ -146,14 +378,45 @@ def validate_baseline(baseline: object, baseline_path: Path) -> dict[str, object
     return baseline
 
 
-def load_baseline(target_dir: Path) -> dict[str, object]:
+def load_baseline(
+    target_dir: Path, key_path: Path = DEFAULT_HMAC_KEY
+) -> dict[str, object]:
+    key_path = _key_path_outside_target(target_dir, key_path)
     baseline_path = target_dir / BASELINE
     with baseline_path.open("r", encoding="utf-8") as f:
-        return validate_baseline(json.load(f), baseline_path)
+        signed_baseline = json.load(f)
+    if (
+        not isinstance(signed_baseline, dict)
+        or set(signed_baseline) != {"version", "files", "hmac_sha256"}
+        or isinstance(signed_baseline.get("version"), bool)
+        or signed_baseline.get("version") != BASELINE_FORMAT_VERSION
+        or not isinstance(signed_baseline.get("files"), dict)
+        or not isinstance(signed_baseline.get("hmac_sha256"), str)
+    ):
+        raise ValueError(
+            f"Unsigned or invalid baseline format: {baseline_path}. "
+            "Create a new baseline to sign it."
+        )
+
+    files = signed_baseline["files"]
+    signature = signed_baseline["hmac_sha256"]
+    if len(signature) != 64 or any(
+        character not in "0123456789abcdefABCDEF" for character in signature
+    ):
+        raise ValueError(f"Invalid baseline HMAC signature: {baseline_path}")
+    key = _load_hmac_key(key_path, create=False)
+    expected_signature = hmac.new(
+        key, _canonical_baseline_payload(files), hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(signature.lower(), expected_signature):
+        raise ValueError(f"Baseline HMAC verification failed: {baseline_path}")
+    return validate_baseline(files, baseline_path)
 
 
-def check_baseline(target_dir: Path) -> dict[str, list[str]]:
-    baseline = load_baseline(target_dir)
+def check_baseline(
+    target_dir: Path, key_path: Path = DEFAULT_HMAC_KEY
+) -> dict[str, list[str]]:
+    baseline = load_baseline(target_dir, key_path)
     return compare_snapshots(build_snapshot(target_dir), baseline)
 
 
@@ -197,6 +460,11 @@ def _snapshot_command(argv: Sequence[str]) -> int:                  #Command-lin
         help="Compare files with an existing baseline",
         description="Report added, modified, and deleted files.",
     )
+    watch_parser = subparsers.add_parser(
+        "watch",
+        help="Monitor a folder for changes",
+        description="Poll a folder and report added, modified, and deleted files.",
+    )
     for command_parser in (baseline_parser, check_parser):
         command_parser.add_argument(
             "directory",
@@ -211,16 +479,81 @@ def _snapshot_command(argv: Sequence[str]) -> int:                  #Command-lin
             action="help",
             help="Show this help message and exit",
         )
+        command_parser.add_argument(
+            "--key-file",
+            type=Path,
+            default=DEFAULT_HMAC_KEY,
+            help=f"HMAC key file outside the baseline folder (default: {DEFAULT_HMAC_KEY})",
+        )
+    watch_parser.add_argument(
+        "directory",
+        nargs="?",
+        type=Path,
+        default=Path("test"),
+        metavar="folder",
+        help="Folder to monitor (default: test)",
+    )
+    watch_parser.add_argument(
+        "--interval",
+        type=float,
+        default=2.0,
+        help="Seconds between scans (default: 2)",
+    )
+    watch_parser.add_argument(
+        "--config",
+        type=Path,
+        default=WATCH_CONFIG,
+        help=f"JSON config file (default: {WATCH_CONFIG})",
+    )
+    watch_parser.add_argument(
+        "--key-file",
+        type=Path,
+        default=DEFAULT_HMAC_KEY,
+        help=f"HMAC key file outside the monitored folder (default: {DEFAULT_HMAC_KEY})",
+    )
+    watch_parser.add_argument("-?", action="help", help="Show this help message and exit")
 
     args = parser.parse_args(argv)
     try:
         if args.command == "baseline":
             baseline = build_snapshot(args.directory)
-            save_baseline(args.directory, baseline)
+            save_baseline(args.directory, baseline, args.key_file)
             print(f"Baseline saved to {args.directory / BASELINE}")
+            print(f"HMAC key file: {args.key_file.expanduser()}")
             return 0
 
-        baseline = load_baseline(args.directory)
+        if args.command == "watch":
+            if args.interval <= 0:
+                raise ValueError("Watch interval must be greater than zero.")
+            ignore_patterns = load_watch_config(args.config)
+            log_path = Path.cwd() / "filewatch.log"
+            log_handler = logging.FileHandler(
+                log_path, encoding="utf-8"
+            )
+            log_handler.setFormatter(
+                logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+            )
+            logger = logging.getLogger("filewatch")
+            logger.setLevel(logging.INFO)
+            logger.propagate = False
+            logger.addHandler(log_handler)
+            try:
+                watch_directory(
+                    args.directory,
+                    args.interval,
+                    ignore_patterns,
+                    logger,
+                    log_path,
+                    args.key_file,
+                )
+            except KeyboardInterrupt:
+                print("\nMonitoring stopped.")
+                return 0
+            finally:
+                logger.removeHandler(log_handler)
+                log_handler.close()
+
+        baseline = load_baseline(args.directory, args.key_file)
         current = build_snapshot(args.directory)
         changes = compare_snapshots(current, baseline)
         for category in ("added", "modified", "deleted"):
@@ -244,7 +577,7 @@ def _snapshot_command(argv: Sequence[str]) -> int:                  #Command-lin
 
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
-    if arguments and arguments[0] in ("baseline", "check"):
+    if arguments and arguments[0] in ("baseline", "check", "watch"):
         return _snapshot_command(arguments)
 
     parser = argparse.ArgumentParser(
