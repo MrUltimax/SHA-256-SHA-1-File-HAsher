@@ -28,9 +28,30 @@ size in bytes, and UTC modified time. Both commands accept an optional folder
 path, for example `python Hasher.py baseline path\to\test-folder`.
 The check command reports added, modified, and deleted files separately, with
 size and modified time for each file (old and current values for modified
-files). Existing hash-only baselines are also accepted.
+files). Hash-only file entries inside a signed baseline are also accepted.
 Use `python Hasher.py baseline --help` or `python Hasher.py check --help` to
 view command-specific options.
+
+Baselines are authenticated with HMAC-SHA-256. The first `baseline` command
+creates a random key at `~/.file_hasher_hmac_key`; keep this key secure and
+outside the baseline folder. `baseline`, `check`, and `watch` accept
+`--key-file` to select another external key file and must use the same key.
+Unsigned baselines from older versions must be recreated. The `check` command
+rejects an invalid signature, and `watch` verifies a baseline when it starts
+and alerts if that baseline is later changed without a valid signature.
+
+Monitor a folder for changes every two seconds (or set another positive
+interval). Added, modified, and deleted files are shown as terminal alerts and
+timestamped in `filewatch.log` in the current working directory. Press Ctrl+C
+to stop:
+
+```powershell
+python Hasher.py watch path\to\folder --interval 5
+```
+
+The default `watch_config.json` contains an `ignore_patterns` list (initially
+`*.tmp` and `.git`). Patterns match file or directory names as well as relative
+paths. Use `--config path\to\config.json` to select another JSON config file.
 
 - SHA-256 is the default
 
